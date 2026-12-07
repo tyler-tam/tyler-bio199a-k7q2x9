@@ -252,7 +252,7 @@ def main():
 
     if TEST_NOTIFY:
         if not notify(f"Test: {LABEL} watcher is working", "Right now:\n" + summary,
-                      tags="white_check_mark"):
+                      priority="urgent", tags="white_check_mark"):
             problems.append("The test notification didn't go through.")
 
     now = time.time()

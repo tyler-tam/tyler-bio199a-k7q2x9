@@ -28,6 +28,7 @@ jobs:
       SECTION_TERM: "Winter"   # Autumn / Winter / Spring / Summer, or "" for any term
       REMIND_MINUTES: "30"     # re-alert every N minutes while a seat stays open; "0" = alert once
       # ---- Don't edit below ----
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       TEST_NOTIFY: ${{ github.event.inputs.test_notification }}
     steps:

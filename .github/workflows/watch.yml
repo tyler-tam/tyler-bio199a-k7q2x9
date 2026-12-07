@@ -1,0 +1,52 @@
+# On GitHub, this file must be named:  .github/workflows/watch.yml
+name: Watch BIO 199A section
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # every 5 minutes (GitHub's minimum; runs are sometimes delayed)
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        description: "Send a test notification to my phone"
+        type: boolean
+        default: true
+
+concurrency:
+  group: section-watcher
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      # ---- What to watch (edit these if needed) ----
+      COURSE_SUBJECT: "BIO"
+      COURSE_CODE: "199A"
+      SECTION_COMPONENT: "LEC"
+      SECTION_NUMBER: "01"
+      SECTION_TERM: "Winter"   # Autumn / Winter / Spring / Summer, or "" for any term
+      REMIND_MINUTES: "30"     # re-alert every N minutes while a seat stays open; "0" = alert once
+      # ---- Don't edit below ----
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      TEST_NOTIFY: ${{ github.event.inputs.test_notification }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load last known state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: watcher-state-${{ github.run_id }}
+          restore-keys: watcher-state-
+
+      - name: Check enrollment
+        id: check
+        run: python3 check_section.py
+
+      - name: Save state
+        if: always() && steps.check.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: watcher-state-${{ github.run_id }}-${{ github.run_attempt }}

@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
 Watches a Stanford course section on ExploreCourses and sends a phone
-notification (through the free ntfy app) when a seat opens up.
+notification (through a Discord webhook, and/or the ntfy app) when a
+seat opens up.
 
 It never logs in to anything and never enrolls you. It only reads the
 public course catalog and tells you to go enroll in Axess yourself.
 
 Settings come from environment variables, set in watch.yml:
   COURSE_SUBJECT, COURSE_CODE, SECTION_COMPONENT, SECTION_NUMBER,
-  SECTION_TERM, REMIND_MINUTES, NTFY_TOPIC, TEST_NOTIFY
+  SECTION_TERM, REMIND_MINUTES, DISCORD_WEBHOOK_URL, NTFY_TOPIC, TEST_NOTIFY
 """
 
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -26,6 +28,7 @@ SECTION = os.environ.get("SECTION_NUMBER", "01").strip()
 TERM = os.environ.get("SECTION_TERM", "Winter").strip()  # "" = any term
 ACADEMIC_YEAR = os.environ.get("ACADEMIC_YEAR", "").strip()  # e.g. 20262027; "" = current
 REMIND_MINUTES = int(os.environ.get("REMIND_MINUTES", "30") or 0)
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "").strip().lower() == "true"
 MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
@@ -35,6 +38,7 @@ STATE_FILE = "state.json"
 SEARCH_URL = "https://explorecourses.stanford.edu/search"
 XML_VIEWS = ["xml-20140630", "xml-20200810"]  # tried in order
 ENROLL_URL = "https://axess.stanford.edu"
+USER_AGENT = "Mozilla/5.0 (compatible; personal-section-watcher)"
 LABEL = f"{SUBJECT} {CODE} {COMPONENT} {SECTION}"
 
 
@@ -50,9 +54,7 @@ def fetch_xml(view):
     if ACADEMIC_YEAR:
         params["academicYear"] = ACADEMIC_YEAR
     url = SEARCH_URL + "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "Mozilla/5.0 (compatible; personal-section-watcher)"}
-    )
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.read()
 
@@ -169,29 +171,62 @@ def describe(s):
 
 # ---------- notifications and state ----------
 
-def notify(title, message, priority="default", tags=None, click=None):
-    if not NTFY_TOPIC:
-        print(f"[no NTFY_TOPIC set, so nothing sent] {title}: {message}")
-        return False
+def _post(url, data, headers):
+    headers = {"User-Agent": USER_AGENT, **headers}  # Discord rejects Python's default agent
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"HTTP {e.code}: {detail}") from None
+
+
+def _send_discord(title, message, priority, click):
+    loud = priority in ("urgent", "high")
+    content = f"**{title}**\n{message}"
+    if click:
+        content += f"\n<{click}>"  # angle brackets = clickable link without a big preview
+    if loud:
+        content = "@everyone " + content  # a ping notifies even if the server is muted to @mentions
+    payload = {
+        "content": content[:2000],
+        "allowed_mentions": {"parse": ["everyone"] if loud else []},
+    }
+    _post(DISCORD_WEBHOOK_URL, json.dumps(payload).encode("utf-8"),
+          {"Content-Type": "application/json"})
+
+
+def _send_ntfy(title, message, priority, tags, click):
     headers = {"Title": title, "Priority": priority}
     if tags:
         headers["Tags"] = tags
     if click:
         headers["Click"] = click
-    req = urllib.request.Request(
-        "https://ntfy.sh/" + urllib.parse.quote(NTFY_TOPIC),
-        data=message.encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            resp.read()
-        print(f"Sent notification: {title}")
-        return True
-    except Exception as e:
-        print(f"Couldn't send notification: {e}")
+    _post("https://ntfy.sh/" + urllib.parse.quote(NTFY_TOPIC), message.encode("utf-8"), headers)
+
+
+def notify(title, message, priority="default", tags=None, click=None):
+    """Send to every destination that's set up. Returns True if any worked."""
+    if not DISCORD_WEBHOOK_URL and not NTFY_TOPIC:
+        print(f"[no notification destination set, so nothing sent] {title}: {message}")
         return False
+    ok = False
+    if DISCORD_WEBHOOK_URL:
+        try:
+            _send_discord(title, message, priority, click)
+            print(f"Sent Discord notification: {title}")
+            ok = True
+        except Exception as e:
+            print(f"Couldn't send Discord notification: {e}")
+    if NTFY_TOPIC:
+        try:
+            _send_ntfy(title, message, priority, tags, click)
+            print(f"Sent ntfy notification: {title}")
+            ok = True
+        except Exception as e:
+            print(f"Couldn't send ntfy notification: {e}")
+    return ok
 
 
 def load_state():
@@ -220,8 +255,11 @@ def main():
     new_state = dict(state)
     problems = []
 
-    if not NTFY_TOPIC:
-        problems.append("The NTFY_TOPIC secret isn't set, so no notifications can be sent.")
+    if not DISCORD_WEBHOOK_URL and not NTFY_TOPIC:
+        problems.append(
+            "No notification destination is set. Add the DISCORD_WEBHOOK_URL secret "
+            "(or NTFY_TOPIC) in GitHub."
+        )
         print("WARNING: " + problems[-1])
 
     try:
@@ -263,7 +301,7 @@ def main():
             title = f"{LABEL} has an open seat!" if not was_open else f"{LABEL} still has an open seat"
             notify(
                 title,
-                summary + "\n\nTap to open Axess and enroll.",
+                summary + "\n\nGo enroll in Axess now:",
                 priority="urgent",
                 tags="rotating_light",
                 click=ENROLL_URL,
